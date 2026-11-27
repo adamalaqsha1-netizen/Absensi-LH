@@ -672,7 +672,10 @@
             scanCameraActive: false,
             scanFacingMode: 'user',
             scanInterval: null,
-            recentCooldown: {},     // Mencegah double scan dalam 15 detik untuk orang yang sama
+            isScanningFrame: false,
+            faceMatcherCache: null,
+            faceMatcherHash: '',
+            recentCooldown: {},     // Mencegah double scan dalam 10 detik untuk orang yang sama
             regStreams: { admin: null, self: null },
             regDescriptors: { admin: null, self: null },
             regPhotos: { admin: null, self: null },
@@ -702,29 +705,29 @@
                 ]
             };
             const blob = new Blob([JSON.stringify(manifest)], { type: 'application/json' });
-            document.getElementById('pwa-manifest').setAttribute('href', URL.createObjectURL(blob));
-        }
-
-        // 3. Muat Model AI Face-API.js
+        // 3. Muat Model AI Face-API.js secara paralel di latar belakang
         async function loadFaceModels() {
             const MODEL_URL = 'https://justadudewhohacks.github.io/face-api.js/models';
             try {
-                updateLoadingText('Mengunduh model deteksi wajah...');
-                await faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL);
-                updateLoadingText('Mengunduh titik biometrik wajah...');
-                await faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL);
-                updateLoadingText('Mengunduh model pengenalan identitas...');
-                await faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL);
+                await Promise.all([
+                    faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
+                    faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+                    faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL)
+                ]);
                 window.appState.modelsLoaded = true;
+                updateScannerStatusBadge('AI Siap • Pemindaian Aktif', 'emerald');
             } catch (err) {
                 console.error("Gagal memuat model AI:", err);
+                updateScannerStatusBadge('Gagal memuat AI, coba muat ulang', 'red');
                 showToast('Gagal memuat model AI dari jaringan. Periksa koneksi internet.', 'error');
             }
         }
 
-        function updateLoadingText(msg) {
-            const el = document.getElementById('loading-status-text');
-            if (el) el.textContent = msg;
+        function updateScannerStatusBadge(text, color = 'emerald') {
+            const badge = document.getElementById('ai-scanner-badge');
+            if (!badge) return;
+            badge.textContent = text;
+            badge.className = `px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-${color}-100 text-${color}-800 dark:bg-${color}-950 dark:text-${color}-300`;
         }
 
         // 4. Inisialisasi Firebase & Sinkronisasi Real-Time Lintas Perangkat
@@ -799,29 +802,29 @@
             }
         }
 
-        // 5. Bootstrapping Aplikasi
-        window.addEventListener('DOMContentLoaded', async () => {
+        // 5. Bootstrapping Aplikasi: Langsung masuk ke Login / View tanpa terblokir unduhan AI
+        window.addEventListener('DOMContentLoaded', () => {
             lucide.createIcons();
             setupPWAManifest();
-            
-            await Promise.all([loadFaceModels(), initCloudSync()]);
 
-            // Sembunyikan layar loading
-            document.getElementById('ai-loading-overlay').classList.add('hidden');
-
-            // Cek apakah URL dibuka melalui QR Code Pendaftaran Mandiri (?mode=register)
+            // Tampilkan antarmuka segera tanpa menunggu loadFaceModels
             const urlParams = new URLSearchParams(window.location.search);
             if (urlParams.get('mode') === 'register') {
                 showView('self-register');
+            } else if (sessionStorage.getItem('master_authenticated') === 'true') {
+                window.appState.isLoggedIn = true;
+                enterDashboard();
             } else {
-                // Cek sesi login aktif di sessionStorage (memungkinkan multi-device login)
-                if (sessionStorage.getItem('master_authenticated') === 'true') {
-                    window.appState.isLoggedIn = true;
-                    enterDashboard();
-                } else {
-                    showView('login');
-                }
+                showView('login');
             }
+
+            // Sembunyikan overlay loading awal agar langsung ke menu login
+            const loadingOverlay = document.getElementById('ai-loading-overlay');
+            if (loadingOverlay) loadingOverlay.classList.add('hidden');
+
+            // Jalankan sinkronisasi cloud & pemuatan model AI di latar belakang
+            initCloudSync();
+            loadFaceModels();
         });
 
         // =====================================================================
@@ -1211,6 +1214,12 @@
                 laser.classList.remove('hidden');
                 label.textContent = 'Matikan Kamera';
 
+                if (!window.appState.modelsLoaded) {
+                    updateScannerStatusBadge('Menyiapkan AI Wajah...', 'amber');
+                } else {
+                    updateScannerStatusBadge('AI Siap • Pemindaian Aktif', 'emerald');
+                }
+
                 // Mirror video jika kamera depan
                 video.style.transform = window.appState.scanFacingMode === 'user' ? 'scaleX(-1)' : 'scaleX(1)';
 
@@ -1227,101 +1236,98 @@
             const video = document.getElementById('scan-video');
             const laser = document.getElementById('scanner-laser-line');
             const label = document.getElementById('scanner-btn-label');
-
-            if (window.appState.scanInterval) {
-                clearInterval(window.appState.scanInterval);
-                window.appState.scanInterval = null;
+        function getCachedFaceMatcher(validParticipants) {
+            const hash = validParticipants.map(p => p.id).join('|');
+            if (window.appState.faceMatcherCache && window.appState.faceMatcherHash === hash) {
+                return window.appState.faceMatcherCache;
             }
-            if (video && video.srcObject) {
-                video.srcObject.getTracks().forEach(t => t.stop());
-                video.srcObject = null;
-            }
-            window.appState.scanCameraActive = false;
-            if (laser) laser.classList.add('hidden');
-            if (label) label.textContent = 'Nyalakan Kamera';
-        };
-
-        window.toggleScannerCamera = function() {
-            if (window.appState.scanCameraActive) {
-                stopScannerCamera();
-            } else {
-                startScannerCamera();
-            }
-        };
-
-        window.switchScanCameraFacing = function() {
-            window.appState.scanFacingMode = window.appState.scanFacingMode === 'user' ? 'environment' : 'user';
-            if (window.appState.scanCameraActive) {
-                startScannerCamera();
-            }
-        };
+            const labeledDescriptors = validParticipants.map(p =>
+                new faceapi.LabeledFaceDescriptors(p.id, [p.descriptor])
+            );
+            const matcher = new faceapi.FaceMatcher(labeledDescriptors, 0.54);
+            window.appState.faceMatcherCache = matcher;
+            window.appState.faceMatcherHash = hash;
+            return matcher;
+        }
 
         function runFaceRecognitionLoop() {
             const video = document.getElementById('scan-video');
             const canvas = document.getElementById('scan-overlay');
 
+            if (window.appState.scanInterval) {
+                clearInterval(window.appState.scanInterval);
+            }
+
+            // Interval dipercepat menjadi 250ms dengan lock frame agar tidak menumpuk
             window.appState.scanInterval = setInterval(async () => {
-                if (!window.appState.scanCameraActive || !window.appState.modelsLoaded || video.paused || video.ended) return;
+                if (
+                    !window.appState.scanCameraActive ||
+                    !window.appState.modelsLoaded ||
+                    window.appState.isScanningFrame ||
+                    video.paused ||
+                    video.ended ||
+                    video.readyState < 2
+                ) return;
 
                 const validParticipants = window.appState.participants.filter(p => p.descriptor && p.descriptor.length === 128);
                 if (validParticipants.length === 0) return;
 
-                const displaySize = { width: video.clientWidth, height: video.clientHeight };
-                faceapi.matchDimensions(canvas, displaySize);
+                window.appState.isScanningFrame = true;
+                try {
+                    const displaySize = { width: video.clientWidth, height: video.clientHeight };
+                    if (displaySize.width === 0 || displaySize.height === 0) return;
+                    faceapi.matchDimensions(canvas, displaySize);
 
-                const detections = await faceapi
-                    .detectAllFaces(video, new faceapi.TinyFaceDetectorOptions({ inputSize: 224, scoreThreshold: 0.5 }))
-                    .withFaceLandmarks()
-                    .withFaceDescriptors();
+                    // Resolusi input 160 untuk kecepatan deteksi tinggi pada HP
+                    const detections = await faceapi
+                        .detectAllFaces(video, new faceapi.TinyFaceDetectorOptions({ inputSize: 160, scoreThreshold: 0.45 }))
+                        .withFaceLandmarks()
+                        .withFaceDescriptors();
 
-                const ctx = canvas.getContext('2d');
-                ctx.clearRect(0, 0, canvas.width, canvas.height);
+                    const ctx = canvas.getContext('2d');
+                    ctx.clearRect(0, 0, canvas.width, canvas.height);
 
-                if (detections.length === 0) return;
+                    if (detections.length === 0) return;
 
-                // Buat FaceMatcher dari seluruh peserta terdaftar
-                const labeledDescriptors = validParticipants.map(p =>
-                    new faceapi.LabeledFaceDescriptors(p.id, [p.descriptor])
-                );
-                const faceMatcher = new faceapi.FaceMatcher(labeledDescriptors, 0.52); // Threshold akurasi
+                    const faceMatcher = getCachedFaceMatcher(validParticipants);
+                    const resizedDetections = faceapi.resizeResults(detections, displaySize);
 
-                const resizedDetections = faceapi.resizeResults(detections, displaySize);
+                    resizedDetections.forEach(det => {
+                        const bestMatch = faceMatcher.findBestMatch(det.descriptor);
+                        const box = det.detection.box;
 
-                resizedDetections.forEach(det => {
-                    const bestMatch = faceMatcher.findBestMatch(det.descriptor);
-                    const box = det.detection.box;
+                        const drawX = window.appState.scanFacingMode === 'user'
+                            ? displaySize.width - box.x - box.width
+                            : box.x;
 
-                    // Sesuaikan koordinat X jika kamera depan di-mirror
-                    const drawX = window.appState.scanFacingMode === 'user'
-                        ? displaySize.width - box.x - box.width
-                        : box.x;
+                        if (bestMatch.label !== 'unknown') {
+                            const matchedPerson = validParticipants.find(p => p.id === bestMatch.label);
+                            if (matchedPerson) {
+                                ctx.strokeStyle = '#22c55e';
+                                ctx.lineWidth = 3;
+                                ctx.strokeRect(drawX, box.y, box.width, box.height);
 
-                    if (bestMatch.label !== 'unknown') {
-                        const matchedPerson = validParticipants.find(p => p.id === bestMatch.label);
-                        if (matchedPerson) {
-                            // Gambar kotak hijau terverifikasi
-                            ctx.strokeStyle = '#22c55e';
-                            ctx.lineWidth = 3;
+                                ctx.fillStyle = '#22c55e';
+                                ctx.fillRect(drawX, box.y - 26, box.width, 26);
+                                ctx.fillStyle = '#ffffff';
+                                ctx.font = 'bold 12px Inter, sans-serif';
+                                ctx.fillText(matchedPerson.nama, drawX + 6, box.y - 8);
+
+                                // Otomatis simpan absensi & lanjut memindai peserta lain tanpa jeda blokir kamera
+                                recordFaceAttendance(matchedPerson);
+                            }
+                        } else {
+                            ctx.strokeStyle = '#ef4444';
+                            ctx.lineWidth = 2;
                             ctx.strokeRect(drawX, box.y, box.width, box.height);
-
-                            ctx.fillStyle = '#22c55e';
-                            ctx.fillRect(drawX, box.y - 26, box.width, 26);
-                            ctx.fillStyle = '#ffffff';
-                            ctx.font = 'bold 12px Inter, sans-serif';
-                            ctx.fillText(matchedPerson.nama, drawX + 6, box.y - 8);
-
-                            // Proses penyimpanan absensi otomatis
-                            recordFaceAttendance(matchedPerson);
                         }
-                    } else {
-                        // Gambar kotak merah jika wajah tidak dikenal
-                        ctx.strokeStyle = '#ef4444';
-                        ctx.lineWidth = 2;
-                        ctx.strokeRect(drawX, box.y, box.width, box.height);
-                    }
-                });
-
-            }, 700);
+                    });
+                } catch (err) {
+                    console.error("Frame scan error:", err);
+                } finally {
+                    window.appState.isScanningFrame = false;
+                }
+            }, 250);
         }
 
         // Simpan Kehadiran Otomatis + Notifikasi Suara "Terima Kasih"
@@ -1329,8 +1335,8 @@
             const now = Date.now();
             const lastScan = window.appState.recentCooldown[person.id] || 0;
             
-            // Cooldown 15 detik agar tidak spamming log saat berdiri di depan kamera
-            if (now - lastScan < 15000) return;
+            // Cooldown 10 detik untuk orang yang sama, sementara peserta lain langsung terdeteksi
+            if (now - lastScan < 10000) return;
             window.appState.recentCooldown[person.id] = now;
 
             const dateObj = new Date();
@@ -1338,22 +1344,25 @@
             const waktu = dateObj.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
             const meetingTitle = document.getElementById('active-meeting-title').value.trim() || 'Meeting Umum';
 
-            // Tampilkan Banner Konfirmasi di Kamera
+            // Tampilkan Banner Konfirmasi Non-Blocking di Kamera (kamera tetap aktif 100%)
             const banner = document.getElementById('scan-result-banner');
             document.getElementById('scan-match-photo').src = person.photoBase64;
             document.getElementById('scan-match-name').textContent = person.nama;
-            document.getElementById('scan-match-info').textContent = `NIK: ${person.nik} • ${person.divisi}`;
+            document.getElementById('scan-match-info').textContent = `NIK: ${person.nik} • ${person.divisi} (Tersimpan)`;
             document.getElementById('scan-match-time').textContent = waktu;
             banner.classList.remove('hidden');
 
-            setTimeout(() => {
+            if (window.appState.bannerTimeout) {
+                clearTimeout(window.appState.bannerTimeout);
+            }
+            window.appState.bannerTimeout = setTimeout(() => {
                 banner.classList.add('hidden');
-            }, 4500);
+            }, 2500);
 
             // Putar Notifikasi Suara "Terima Kasih"
             speakNotification(person.nama);
 
-            // Simpan ke Database Rekapitulasi
+            // Simpan ke Database Rekapitulasi secara otomatis
             const record = {
                 tanggal,
                 waktu,
